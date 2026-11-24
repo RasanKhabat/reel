@@ -20,7 +20,9 @@ pub fn write(message: &str) {
     }
     let now = time_of_day();
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
-        let _ = writeln!(f, "{now} {message}");
+        // One write per line: with append, a single write lands whole, so lines from the
+        // mover threads and the main thread can't interleave.
+        let _ = f.write_all(format!("{now} {message}\n").as_bytes());
     }
 }
 

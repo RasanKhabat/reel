@@ -73,7 +73,7 @@ per-app mover threads (`mover.rs`). Input arrives from global hotkeys and a scro
 - **Re-entrancy:** `with_desk` uses `try_borrow_mut` and re-queues instead of panicking; delayed
   callbacks look the strip up again by display key and do nothing if it is gone.
 - **A hung app must never freeze Reel.** AX timeouts: 0.5 s system-wide, 0.3 s per managed window,
-  0.1 s for enhanced-UI toggles. A pid whose call fails with `kAXErrorCannotComplete` after ≥90 ms
+  0.1 s for enhanced-UI toggles. A pid whose call fails with `kAXErrorCannotComplete` after ≥250 ms
   is backed off for 3 s; on the main thread its calls fail fast. Unresponsive apps' windows are
   not treated as closed; `Mover::flush` does not wait for them.
 - **Moves are latest-value:** each mover mailbox keeps only the newest frame per window, so slow apps

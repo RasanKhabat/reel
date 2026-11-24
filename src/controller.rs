@@ -150,6 +150,15 @@ pub struct StripController {
     settled: HashMap<WinId, (Size, Size)>,
     /// Experiment "pause enhanced UI": apps whose AXEnhancedUserInterface Reel turned off.
     eui_paused: HashSet<i32>,
+    /// Apps known to have AXEnhancedUserInterface off (or not at all), so they aren't asked
+    /// again: probing every app at every animation start stalled the main thread. "On" isn't
+    /// remembered, so an app whose mode was turned off since is never switched back on.
+    eui_off: HashSet<i32>,
+    /// A `verify_sizes` retry is scheduled for after an app's back-off ends.
+    recheck_pending: bool,
+    /// Per app: retries in a row that still found it busy (capped, so a hung app costs
+    /// little and can't use up the retries of other apps).
+    recheck_rounds: HashMap<i32, u8>,
     /// Recent size changes Reel reacted to, per window: (since, how many).
     resize_burst: HashMap<WinId, (Instant, u32)>,
     /// The size Reel last took over from the window itself (a hand or app resize), not one
@@ -197,6 +206,9 @@ impl StripController {
             settled: HashMap::new(),
             width_anim: HashMap::new(),
             eui_paused: HashSet::new(),
+            eui_off: HashSet::new(),
+            recheck_pending: false,
+            recheck_rounds: HashMap::new(),
             resize_burst: HashMap::new(),
             adopted_size: HashMap::new(),
         }
@@ -723,6 +735,11 @@ impl StripController {
 
     /// An app quit: drop all of its windows at once.
     pub fn remove_app(&mut self, pid: i32) -> bool {
+        // Before the early return: a later app may reuse the pid, even if this strip no
+        // longer holds any of its windows.
+        self.eui_off.remove(&pid);
+        self.eui_paused.remove(&pid);
+        self.recheck_rounds.remove(&pid);
         let ids: Vec<WinId> = self.wins.iter().filter(|(_, w)| w.pid == pid).map(|(id, _)| *id).collect();
         if ids.is_empty() {
             return false;
@@ -802,12 +819,17 @@ impl StripController {
     fn pause_enhanced_ui(&mut self) {
         let pids: HashSet<i32> = self.wins.values().map(|w| w.pid).collect();
         for pid in pids {
-            if self.eui_paused.contains(&pid) {
+            if self.eui_paused.contains(&pid) || self.eui_off.contains(&pid) {
                 continue;
             }
             let app = Element::application(pid);
             app.set_timeout(0.1);
-            if app.bool("AXEnhancedUserInterface") == Some(true) {
+            // No answer (busy): ask again next animation.
+            let on = app.bool_answer("AXEnhancedUserInterface");
+            if on == Some(false) {
+                self.eui_off.insert(pid);
+            }
+            if on == Some(true) {
                 app.set_bool("AXEnhancedUserInterface", false);
                 self.eui_paused.insert(pid);
             }
@@ -1087,6 +1109,8 @@ impl StripController {
         let area = self.usable();
         crate::mover::Mover::flush(std::time::Duration::from_millis(200));
         let mut fixed = 0;
+        let mut skipped_busy: HashSet<i32> = HashSet::new();
+        let mut answered: HashSet<i32> = HashSet::new();
         for col in self.strip.columns.clone() {
             let w = self.strip.width(&col);
             for (id, (ry, rh)) in col.windows.iter().zip(self.strip.rows(&col)) {
@@ -1095,7 +1119,13 @@ impl StripController {
                     continue; // parked
                 }
                 let Some(win) = self.wins.get(id) else { continue };
-                let Some(frame) = win.el.frame() else { continue };
+                let Some(frame) = win.el.frame() else {
+                    if ax::app_unresponsive(win.pid) {
+                        skipped_busy.insert(win.pid);
+                    }
+                    continue;
+                };
+                answered.insert(win.pid);
                 let want_w = self.applied.get(id).map(|a| a.0).unwrap_or(w);
                 let in_place = (frame.x - px).abs() <= 1.0 && (frame.y - py).abs() <= 1.0;
                 let exact = (frame.h - rh).abs() <= 1.0 && (frame.w - want_w).abs() <= 1.0;
@@ -1117,6 +1147,29 @@ impl StripController {
         if fixed > 0 {
             crate::log::write(&format!("  corrected the size of {fixed} window(s) that drifted"));
         }
+        self.recheck_after_back_off(&skipped_busy, &answered);
+    }
+
+    /// While an app is in its back-off, Reel's own moves and checks skip it, and nothing
+    /// came back for its windows afterwards: they stayed wherever they were. Check again
+    /// once the back-off (3 s) is over, at most 3 times in a row per app. Not counted in
+    /// `PENDING_CHECKS`: it only follows a real back-off, only moves windows that are out of
+    /// place, and the tests' hung-app cases would wait up to ~9 s more for it.
+    fn recheck_after_back_off(&mut self, skipped_busy: &HashSet<i32>, answered: &HashSet<i32>) {
+        if !plan_recheck(&mut self.recheck_rounds, skipped_busy, answered, self.recheck_pending) {
+            return;
+        }
+        self.recheck_pending = true;
+        let key = self.display.key.clone();
+        crate::later(3.1, move |d| {
+            if let Some(s) = d.strips.iter_mut().find(|s| s.key() == key) {
+                s.recheck_pending = false;
+                // While animating, the settle path runs `verify_sizes` anyway.
+                if !s.animating {
+                    s.verify_sizes();
+                }
+            }
+        });
     }
 
     /// Posts windows' current animated positions (and moves tab bars / decor).
@@ -1319,4 +1372,72 @@ type Size = (f64, f64);
 /// Two sizes the same to within a point.
 fn close(a: Size, b: Size) -> bool {
     (a.0 - b.0).abs() <= 1.0 && (a.1 - b.1).abs() <= 1.0
+}
+
+/// Max catch-up retries in a row for one app that stays busy.
+const RECHECK_ROUNDS: u8 = 3;
+
+/// Whether to schedule a `verify_sizes` retry after a pass that skipped the busy apps in
+/// `skipped` and read windows of the apps in `answered`. An app that answered starts its
+/// count over; each app may cause at most `RECHECK_ROUNDS` retries in a row, so one hung
+/// app neither costs much nor blocks the retries of other apps.
+fn plan_recheck(rounds: &mut HashMap<i32, u8>, skipped: &HashSet<i32>, answered: &HashSet<i32>, pending: bool) -> bool {
+    for pid in answered.difference(skipped) {
+        rounds.remove(pid);
+    }
+    let due: Vec<i32> = skipped.iter().copied().filter(|p| rounds.get(p).copied().unwrap_or(0) < RECHECK_ROUNDS).collect();
+    if pending || due.is_empty() {
+        return false;
+    }
+    for pid in due {
+        *rounds.entry(pid).or_insert(0) += 1;
+    }
+    true
+}
+
+#[cfg(test)]
+mod recheck_tests {
+    use super::*;
+
+    fn set(pids: &[i32]) -> HashSet<i32> {
+        pids.iter().copied().collect()
+    }
+
+    #[test]
+    fn retries_a_busy_app_up_to_the_cap() {
+        let mut rounds = HashMap::new();
+        for _ in 0..RECHECK_ROUNDS {
+            assert!(plan_recheck(&mut rounds, &set(&[1]), &set(&[]), false));
+        }
+        assert!(!plan_recheck(&mut rounds, &set(&[1]), &set(&[]), false));
+    }
+
+    #[test]
+    fn a_hung_app_does_not_block_another() {
+        let mut rounds = HashMap::new();
+        for _ in 0..RECHECK_ROUNDS {
+            plan_recheck(&mut rounds, &set(&[1]), &set(&[]), false);
+        }
+        assert!(plan_recheck(&mut rounds, &set(&[1, 2]), &set(&[]), false));
+        assert_eq!(rounds.get(&1), Some(&RECHECK_ROUNDS));
+        assert_eq!(rounds.get(&2), Some(&1));
+    }
+
+    #[test]
+    fn an_answer_starts_the_count_over() {
+        let mut rounds = HashMap::new();
+        for _ in 0..RECHECK_ROUNDS {
+            plan_recheck(&mut rounds, &set(&[1]), &set(&[]), false);
+        }
+        assert!(!plan_recheck(&mut rounds, &set(&[]), &set(&[1]), false));
+        assert!(rounds.is_empty());
+        assert!(plan_recheck(&mut rounds, &set(&[1]), &set(&[]), false));
+    }
+
+    #[test]
+    fn nothing_new_while_a_retry_is_pending() {
+        let mut rounds = HashMap::new();
+        assert!(!plan_recheck(&mut rounds, &set(&[1]), &set(&[]), true));
+        assert!(rounds.is_empty());
+    }
 }

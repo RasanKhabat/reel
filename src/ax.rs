@@ -120,8 +120,8 @@ impl Element {
         let start = std::time::Instant::now();
         let err = f();
         // The same error also comes back at once for some refusals; only a request that
-        // waited (most of) its timeout means the app is busy. Normal answers take a few
-        // milliseconds; Reel's shortest timeout is 0.1 s.
+        // waited out a long timeout means the app is busy. Normal answers take a few
+        // milliseconds. Only the 0.3 s / 0.5 s requests can flag an app (see `SLOW`).
         if err == kAXErrorCannotComplete && pid > 0 && start.elapsed() >= unresponsive::SLOW {
             unresponsive::mark(pid);
         }
@@ -140,6 +140,17 @@ impl Element {
 
     pub fn string(&self, attr: &str) -> Option<String> {
         self.copy(attr).ok().and_then(|v| string_from_cf(v.0))
+    }
+
+    /// Reads a yes/no setting the app may not have. `None` only when the app gave no answer
+    /// (it timed out, or it is in its back-off); a missing setting or another error is
+    /// `Some(false)`, a definite answer worth remembering.
+    pub fn bool_answer(&self, attr: &str) -> Option<bool> {
+        match self.copy(attr) {
+            Err(e) if e == kAXErrorCannotComplete => None,
+            Err(_) => Some(false),
+            Ok(v) => Some(unsafe { CFGetTypeID(v.0) == CFBooleanGetTypeID() && CFBooleanGetValue(v.0) != 0 }),
+        }
     }
 
     pub fn bool(&self, attr: &str) -> Option<bool> {
@@ -281,7 +292,13 @@ mod unresponsive {
     use std::time::{Duration, Instant};
 
     const BACK_OFF: Duration = Duration::from_secs(3);
-    pub const SLOW: Duration = Duration::from_millis(90);
+    /// How long a timed-out request must have waited to flag its app. Reel's timeouts:
+    /// 0.1 s for the enhanced-UI probe at the start of an animation, 0.3 s for windows and
+    /// focus, 0.5 s for apps and the system-wide default. A healthy app that's busy for a
+    /// moment (e.g. relaying out during a resize) often misses the 0.1 s probe; it was
+    /// flagged at 90 ms and its windows were left behind for 3 s. Between 0.1 and 0.3 s,
+    /// only the longer requests count.
+    pub const SLOW: Duration = Duration::from_millis(250);
     static UNTIL: Mutex<Option<HashMap<i32, Instant>>> = Mutex::new(None);
 
     fn on_main_thread() -> bool {
