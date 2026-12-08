@@ -24,7 +24,9 @@ animation experiments, bugs found; large — grep it, don't read whole).
 - Toolchain: Homebrew cargo is broken (libgit2 vs llhttp); use `PATH=$HOME/.cargo/bin:$PATH`.
 
 ## Next
-- Cut 0.4.1 (push `v0.4.1` tag) when the user says so.
+- v0.4.2 released 12-08 (back-off + multi-display parking). Not yet checked on two real displays.
+- Release CI's `HOMEBREW_TAP_TOKEN` secret is invalid: the tap step fails; 0.4.2's tap update
+  was pushed by hand. Renew the token (repo settings → secrets) before the next release.
 
 ## How to work here
 - Build: `./build.sh` → build/Reel.app (needs "Reel Local Signing" cert or macOS re-asks Accessibility).
@@ -36,7 +38,7 @@ animation experiments, bugs found; large — grep it, don't read whole).
 - Log: `~/Library/Logs/Reel/reel.log`. Commit when green; no Claude attribution. Keep reports short.
 
 ## Log (newest first, keep ≤8)
-- 12-08 Multi-display parking fix; unit tests 45, e2e not run.
+- 12-08 Multi-display parking fix (e2e not run); released v0.4.2, tap updated by hand.
 - 11-24 False back-off fix (apps lagging behind); unit tests 39, e2e 301/302 unconfirmed flake.
 - 11-19 Device Hub tiling fix; e2e run, two regressions fixed, 302/302.
 - 11-11 Committed the unresponsive-app back-off and lock/wake/gesture robustness fixes.
