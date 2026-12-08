@@ -26,7 +26,7 @@ animation experiments, bugs found; large — grep it, don't read whole).
 ## Next
 - v0.4.2 released 12-08 (back-off + multi-display parking). Not yet checked on two real displays.
 - Release CI's `HOMEBREW_TAP_TOKEN` secret is invalid: the tap step fails; 0.4.2's tap update
-  was pushed by hand. Renew the token (repo settings → secrets) before the next release.
+  was pushed by hand. Token renewed 12-08; release workflow is now safe to re-run.
 
 ## How to work here
 - Build: `./build.sh` → build/Reel.app (needs "Reel Local Signing" cert or macOS re-asks Accessibility).
