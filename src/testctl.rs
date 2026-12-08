@@ -71,6 +71,22 @@ fn run(command: String, id: String) {
                 _ => crate::log::write(&format!("unknown test command {c}")),
             }
         }
+        // displays:x,y,w,h;x,y,w,h makes up extra displays (AX coordinates) for parking to
+        // avoid; "displays:" removes them.
+        c if c.starts_with("displays:") => {
+            let rects: Option<Vec<crate::geometry::Rect>> = c["displays:".len()..]
+                .split(';')
+                .filter(|p| !p.is_empty())
+                .map(|p| {
+                    let v: Vec<f64> = p.split(',').filter_map(|n| n.trim().parse().ok()).collect();
+                    (v.len() == 4).then(|| crate::geometry::Rect::new(v[0], v[1], v[2], v[3]))
+                })
+                .collect();
+            match rects {
+                Some(r) => crate::with_desk(move |d| d.set_fake_displays(r)),
+                None => crate::log::write(&format!("unknown test command {c}")),
+            }
+        }
         other => match crate::shortcuts::Command::from_raw(other) {
             Some(c) => crate::with_desk(move |d| {
                 d.perform(c);

@@ -112,9 +112,13 @@ Files: `Strip.swift` (pure model), `StripController.swift` (one display), `Desk.
 - One `StripController` per `NSScreen`. Windows go to the display containing their centre, else
   the nearest one; windows already in a strip stay put even while parked off-screen.
   Display add/remove rebuilds strips (debounced 0.6 s) from the just-saved layout.
-- Parking with multiple displays: a side edge that touches another display can't be used (the
-  sliver would show on the neighbour), so columns leaving through that edge drop below the
-  bottom edge instead.
+- Parking with multiple displays (`choose_spot` in controller.rs): each column takes the first
+  spot whose window rectangle overlaps no other display: its side with a 2 pt sliver, below
+  the bottom edge, the bottom corner on its side, the other bottom corner (corners keep a 2 pt
+  sliver; never the top, macOS keeps title bars below the menu bar); else the least overlap.
+  Works for any arrangement (side by side, stacked, L-shaped). Moved windows are in `parked`:
+  `commit` and `verify_sizes` leave them alone (before 2026-12, x-only checks pulled windows
+  parked below the bottom edge back on screen over the visible ones).
 - Swipe: session `CGEventTap` on scroll events, only while ⌃⌥ held; events are swallowed so the
   app underneath doesn't scroll. Rubber-band past the ends (tanh), on release projects
   0.18 s of velocity and snaps to the nearest column start; focus moves to the first fully
@@ -130,8 +134,9 @@ Files: `Strip.swift` (pure model), `StripController.swift` (one display), `Desk.
   animation loop.
 
 ### Unknown / untested
-- Not yet tested on real hardware with 2+ displays; "park below the bottom edge" may be
-  pulled back by macOS for some apps.
+- Multi-display parking is covered by unit tests and an e2e case with made-up displays
+  (`displays:` test command), not yet confirmed on real hardware; macOS may still nudge or
+  resize windows parked below the bottom edge or in a corner.
 - Swipe direction sign assumes natural scrolling semantics of `PointDeltaAxis2`; if it feels
   inverted it's a one-character flip in `StripController.drag(by:)`.
 - If "Use scroll gesture with modifier keys to zoom" is set to ⌃ in Accessibility settings,

@@ -40,6 +40,11 @@ pub struct Desk {
     /// The saved strips as they were when that display change began. Retries rebuild from
     /// this copy so a partial layout saved meanwhile can't change the order.
     retry_reference: HashMap<String, SavedStrip>,
+    /// During a display change: which display (key) each window's strip was on, so a
+    /// window parked below or beside its display isn't handed to a neighbour.
+    prev_owners: Vec<(Element, String)>,
+    /// Test mode only: made-up displays (AX coordinates) that parking must also avoid.
+    fake_displays: Vec<Rect>,
     mtm: MainThreadMarker,
     pub last_tick: Instant,
 }
@@ -69,6 +74,8 @@ impl Desk {
             display_generation: 0,
             pending_expected: None,
             retry_reference: HashMap::new(),
+            prev_owners: Vec::new(),
+            fake_displays: Vec::new(),
             mtm,
             last_tick: Instant::now(),
         }
@@ -151,6 +158,10 @@ impl Desk {
         let ph = geometry::primary_height(self.mtm);
         let displays = geometry::displays(self.mtm);
         let action = Self::overlay_action();
+        let r = |r: &Rect| format!("({}, {}, {} × {})", r.x, r.y, r.w, r.h);
+        for d in &displays {
+            crate::log::write(&format!("display {}: full {}, usable {}", d.name, r(&d.full), r(&d.usable)));
+        }
         self.strips = displays
             .iter()
             .map(|d| {
@@ -161,15 +172,24 @@ impl Desk {
                 let mut s = StripController::new(d.clone(), self.saved.gap, ph, action.clone(), overview);
                 s.show_border = self.show_border;
                 s.dim_inactive = self.dim_inactive;
-                // Which sides touch another display (parking must avoid them).
-                let me = d.appkit_full;
-                let overlaps = |r: &Rect| r.y < me.max_y() && r.max_y() > me.y;
-                let left = displays.iter().any(|o| o.key != d.key && (o.appkit_full.max_x() - me.x).abs() < 2.0 && overlaps(&o.appkit_full));
-                let right = displays.iter().any(|o| o.key != d.key && (o.appkit_full.x - me.max_x()).abs() < 2.0 && overlaps(&o.appkit_full));
-                s.set_neighbors(left, right);
+                // Parked columns must not land on another display.
+                s.set_other_displays(displays.iter().filter(|o| o.key != d.key).map(|o| o.full).chain(self.fake_displays.iter().copied()).collect());
                 s
             })
             .collect();
+    }
+
+    /// Test mode: pretend these displays exist too (parking avoids them), then re-place
+    /// every window. An empty list removes them.
+    pub fn set_fake_displays(&mut self, fakes: Vec<Rect>) {
+        self.fake_displays = fakes;
+        let all: Vec<(String, Rect)> = self.strips.iter().map(|s| (s.display.key.clone(), s.display.full)).collect();
+        for s in &mut self.strips {
+            let others = all.iter().filter(|(k, _)| *k != s.display.key).map(|(_, r)| *r).chain(self.fake_displays.iter().copied()).collect();
+            s.set_other_displays(others);
+            s.reapply();
+        }
+        crate::ensure_clock();
     }
 
     /// Every tileable window, with its pid and frame.
@@ -205,7 +225,8 @@ impl Desk {
     fn assign_and_rebuild(&mut self, live: Vec<(Element, i32, Rect)>, from_retry_reference: bool) {
         let mut assigned: Vec<Vec<(Element, i32, Rect)>> = vec![vec![]; self.strips.len()];
         for (el, pid, frame) in live {
-            let owner = self.strips.iter().position(|s| s.contains(&el)).or_else(|| self.nearest(&frame));
+            let was_on = self.prev_owners.iter().find(|(e, _)| *e == el).and_then(|(_, key)| self.strips.iter().position(|s| s.key() == key));
+            let owner = self.strips.iter().position(|s| s.contains(&el)).or(was_on).or_else(|| self.nearest(&frame));
             if let Some(i) = owner {
                 assigned[i].push((el, pid, frame));
             }
@@ -263,6 +284,15 @@ impl Desk {
             self.retry_reference = self.saved.strips.clone();
         }
         self.pending_expected = Some(expected);
+        // Remember where each held window lives (keeping older entries for windows a
+        // mid-retry strip doesn't hold yet).
+        let mut owners: Vec<(Element, String)> = self.strips.iter().flat_map(|s| s.elements().map(|e| (e.clone(), s.key().to_string()))).collect();
+        for (e, key) in std::mem::take(&mut self.prev_owners) {
+            if !owners.iter().any(|(o, _)| *o == e) {
+                owners.push((e, key));
+            }
+        }
+        self.prev_owners = owners;
         for s in &mut self.strips {
             s.stop();
         }
@@ -320,6 +350,7 @@ impl Desk {
     fn end_display_retries(&mut self) {
         self.pending_expected = None;
         self.retry_reference.clear();
+        self.prev_owners.clear();
     }
 
     /// The strip holding the focused window; else the one under the pointer.
@@ -565,6 +596,7 @@ impl Desk {
                 }
             }
         }
+        s.log_focus();
         crate::ensure_clock();
     }
 

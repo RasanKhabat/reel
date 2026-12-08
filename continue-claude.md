@@ -7,7 +7,7 @@ Code contracts (EGM): `EGM.md`, `src/EGM.md`, `swift/EGM.md`; plan changes with 
 `docs/designs/`. Deep docs (only if needed): README.md (user-facing: shortcuts, install, dev), NOTES.md (design history,
 animation experiments, bugs found; large — grep it, don't read whole).
 
-## State (2026-11-24)
+## State (2026-12-08)
 - Released v0.4.0 (Oct 25). After it, on main: Show desktop (⌃⌥D), flicker fix, left-edge resize fix,
   freeze fix for slow apps (Oct 29).
 - 11-11 committed: back-off from unresponsive apps, resize-loop guard, lock/unlock/wake fixes, lost
@@ -17,6 +17,11 @@ animation experiments, bugs found; large — grep it, don't read whole).
 - 11-24: healthy apps were flagged "isn't answering" (0.1 s enhanced-UI probe vs 90 ms threshold)
   and their windows lagged; threshold now 250 ms, probe answer cached, verify_sizes retries per app
   after a back-off. Last e2e 301/302 (focus step at suite start, likely flake, unconfirmed).
+- 12-08: multi-display parking: `choose_spot` avoids every other display (side, below,
+  corners); parked windows no longer pulled back on screen; display layout logged; strip line
+  logged after the command. Test cmd `displays:` + new e2e case (in ../reel-swift) not run
+  yet. Needs a real two-display check (side by side and laptop below).
+- Toolchain: Homebrew cargo is broken (libgit2 vs llhttp); use `PATH=$HOME/.cargo/bin:$PATH`.
 
 ## Next
 - Cut 0.4.1 (push `v0.4.1` tag) when the user says so.
@@ -31,6 +36,7 @@ animation experiments, bugs found; large — grep it, don't read whole).
 - Log: `~/Library/Logs/Reel/reel.log`. Commit when green; no Claude attribution. Keep reports short.
 
 ## Log (newest first, keep ≤8)
+- 12-08 Multi-display parking fix; unit tests 45, e2e not run.
 - 11-24 False back-off fix (apps lagging behind); unit tests 39, e2e 301/302 unconfirmed flake.
 - 11-19 Device Hub tiling fix; e2e run, two regressions fixed, 302/302.
 - 11-11 Committed the unresponsive-app back-off and lock/wake/gesture robustness fixes.

@@ -124,8 +124,13 @@ pub struct StripController {
     border: Option<Ring>,
     veils: HashMap<WinId, Ring>,
     drag_raw: Option<f64>,
-    neighbor_left: bool,
-    neighbor_right: bool,
+    /// The other displays (AX coordinates): parked columns must not land on them.
+    other_displays: Vec<Rect>,
+    /// Windows the last frame moved away from their natural spot (pinched to a sliver,
+    /// below the bottom edge or in a corner). Reel leaves their size and place alone.
+    parked: HashSet<WinId>,
+    /// "No free parking spot" was logged for this display layout.
+    logged_no_spot: bool,
     pub animating: bool,
     last_overview_offset: f64,
     primary_height: f64,
@@ -190,8 +195,9 @@ impl StripController {
             border: None,
             veils: HashMap::new(),
             drag_raw: None,
-            neighbor_left: false,
-            neighbor_right: false,
+            other_displays: Vec::new(),
+            parked: HashSet::new(),
+            logged_no_spot: false,
             animating: false,
             last_overview_offset: f64::NAN,
             primary_height,
@@ -230,9 +236,10 @@ impl StripController {
         self.find(el).is_some()
     }
 
-    pub fn set_neighbors(&mut self, left: bool, right: bool) {
-        self.neighbor_left = left;
-        self.neighbor_right = right;
+    /// The other displays' full frames (AX coordinates), for choosing parking spots.
+    pub fn set_other_displays(&mut self, others: Vec<Rect>) {
+        self.other_displays = others;
+        self.logged_no_spot = false;
     }
 
     // MARK: Building
@@ -353,7 +360,12 @@ impl StripController {
         self.wins.values().all(|w| live.iter().any(|(e, _, _)| *e == w.el))
     }
 
-    pub fn window_count(&self) -> usize {
+    /// The windows this strip holds.
+    pub fn elements(&self) -> impl Iterator<Item = &Element> {
+        self.wins.values().map(|w| &w.el)
+    }
+
+        pub fn window_count(&self) -> usize {
         self.strip.all_windows().count()
     }
 
@@ -384,6 +396,11 @@ impl StripController {
         if !focus_guard_armed() && !self.focus_pending {
             self.sync_focus_with_system();
         }
+        !self.strip.columns.is_empty()
+    }
+
+    /// Logs where focus is, after a command ran (so the line shows its result).
+    pub fn log_focus(&self) {
         match self.strip.focused_window().and_then(|id| self.wins.get(&id)) {
             Some(w) => crate::log::write(&format!(
                 "  strip: column {}/{}, row {}/{}, window \"{} — {}\"",
@@ -396,7 +413,6 @@ impl StripController {
             )),
             None => crate::log::write("  strip is empty"),
         }
-        !self.strip.columns.is_empty()
     }
 
     fn refuse(&self, reason: &str) {
@@ -884,6 +900,16 @@ impl StripController {
                     if self.settled.get(id).is_some_and(|(asked, got)| close(*asked, (w, rh)) && self.applied.get(id).is_some_and(|a| close(*a, *got))) {
                         continue; // the app already chose its own size for this request
                     }
+                    // A parked window keeps its spot: moving it to its row first would put
+                    // it on screen (or on another display), and macOS caps the height of
+                    // a window parked below the bottom edge. Forget what it was given, so
+                    // the size is applied once the column is back (next commit, or
+                    // `verify_sizes` when the move settles).
+                    if self.parked.contains(id) {
+                        self.applied.remove(id);
+                        self.width_anim.remove(id);
+                        continue;
+                    }
                     // Experiment "live resizing": a width-only change animates instead of
                     // jumping (see `push_frame` and `finish_width_anims`).
                     if let Some(&(aw, ah)) = self.applied.get(id) {
@@ -1115,8 +1141,8 @@ impl StripController {
             let w = self.strip.width(&col);
             for (id, (ry, rh)) in col.windows.iter().zip(self.strip.rows(&col)) {
                 let Some(&(px, py)) = self.last_pushed.get(id) else { continue };
-                if px + w <= area.x + 40.0 || px >= area.max_x() - 40.0 {
-                    continue; // parked
+                if self.parked.contains(id) || px + w <= area.x + 40.0 || px >= area.max_x() - 40.0 {
+                    continue; // parked, or barely on screen
                 }
                 let Some(win) = self.wins.get(id) else { continue };
                 let Some(frame) = win.el.frame() else {
@@ -1195,8 +1221,18 @@ impl StripController {
                 let out = if sx_screen + w / 2.0 < area.x + area.w / 2.0 { area.x - w - sx_screen } else { area.max_x() - sx_screen };
                 sx_screen += out * self.desktop.value;
             }
-            let (x, hidden) = self.park(sx_screen, w, area);
+            let spot = choose_spot(sx_screen, w, area, full, &self.other_displays);
+            if spot.overlap > 0.0 && !self.logged_no_spot {
+                self.logged_no_spot = true;
+                crate::log::write(&format!("  no free parking spot on {}; using the one that overlaps another display least", self.display.name));
+            }
+            let (x, hidden) = (spot.x, spot.hidden);
             for id in &col.windows {
+                if spot.moved {
+                    self.parked.insert(*id);
+                } else {
+                    self.parked.remove(id);
+                }
                 let y = if hidden { full.max_y() - PEEK } else { area.y + self.row_y.get(id).copied().unwrap_or(self.strip.gap) };
                 let p = (x.round(), y.round());
                 let size = self.width_anim.get(id).map(|(sp, h)| (sp.value.round(), *h));
@@ -1269,25 +1305,6 @@ impl StripController {
         }
     }
 
-    /// Where an off-screen column goes. Normally it waits at the nearest side edge with a
-    /// sliver showing. If another display touches that edge the sliver would show up there,
-    /// so instead it drops below the bottom edge (`hidden`).
-    fn park(&self, x: f64, w: f64, area: Rect) -> (f64, bool) {
-        if x < area.x {
-            if self.neighbor_left {
-                return (area.x, true);
-            }
-            return (x.max(area.x - w + PEEK), false);
-        }
-        if x + w > area.max_x() {
-            if self.neighbor_right {
-                return (area.x.max(area.max_x() - w), true);
-            }
-            return (x.min(area.max_x() - PEEK), false);
-        }
-        (x, false)
-    }
-
     // MARK: Persistence
 
     pub fn snapshot(&self) -> SavedStrip {
@@ -1319,6 +1336,7 @@ impl StripController {
         self.applied.remove(&id);
         self.row_y.remove(&id);
         self.last_pushed.remove(&id);
+        self.parked.remove(&id);
         self.veils.remove(&id);
     }
 
@@ -1372,6 +1390,58 @@ type Size = (f64, f64);
 /// Two sizes the same to within a point.
 fn close(a: Size, b: Size) -> bool {
     (a.0 - b.0).abs() <= 1.0 && (a.1 - b.1).abs() <= 1.0
+}
+
+/// Where a column goes this frame.
+#[derive(Debug, PartialEq)]
+struct Spot {
+    x: f64,
+    /// Not at its natural spot: pinched to a sliver, below the bottom edge or in a corner.
+    moved: bool,
+    /// Below the bottom edge or in a corner (out of sight: tab bars and decor hide).
+    hidden: bool,
+    /// How much of the window would sit on other displays (0 unless no spot was free).
+    overlap: f64,
+}
+
+/// Where a column whose natural left edge is `x` goes. A column at least partly on screen
+/// stays put unless that puts it on another display. Otherwise, in order, the first that
+/// overlaps no other display: the side it is leaving through with a `PEEK` sliver; below
+/// the bottom edge; the bottom corner on that side; the other bottom corner (corners keep
+/// a `PEEK` sliver too: macOS may not keep a window that's on no display at all). If none
+/// is free, the one that overlaps least. Columns fill the usable height, so the tested
+/// rectangle is `area`'s height. Top is never used: macOS keeps title bars below the menu
+/// bar. `area` is this display's usable frame, `full` its whole frame, `others` the other
+/// displays' whole frames, all in AX coordinates.
+fn choose_spot(x: f64, w: f64, area: Rect, full: Rect, others: &[Rect]) -> Spot {
+    let overlap = |cx: f64, cy: f64| others.iter().map(|o| Rect::new(cx, cy, w, area.h).overlap_area(o)).sum::<f64>();
+    let below = full.max_y() - PEEK;
+    let showing = x + w > area.x + PEEK && x < area.max_x() - PEEK;
+    if showing && overlap(x, area.y) == 0.0 {
+        return Spot { x, moved: false, hidden: false, overlap: 0.0 };
+    }
+    let left = x + w / 2.0 < area.mid_x();
+    let pinched = if left { x.max(area.x - w + PEEK) } else { x.min(area.max_x() - PEEK) };
+    let near_corner = if left { full.x - w + PEEK } else { full.max_x() - PEEK };
+    let far_corner = if left { full.max_x() - PEEK } else { full.x - w + PEEK };
+    let candidates = [
+        (pinched, area.y, false),
+        (if left { area.x } else { area.x.max(area.max_x() - w) }, below, true),
+        (near_corner, below, true),
+        (far_corner, below, true),
+    ];
+    let mut best: Option<Spot> = None;
+    for (cx, cy, hidden) in candidates {
+        let o = overlap(cx, cy);
+        let spot = Spot { x: cx, moved: true, hidden, overlap: o };
+        if o == 0.0 {
+            return spot;
+        }
+        if best.as_ref().is_none_or(|b| o < b.overlap) {
+            best = Some(spot);
+        }
+    }
+    best.expect("candidates is not empty")
 }
 
 /// Max catch-up retries in a row for one app that stays busy.
@@ -1439,5 +1509,83 @@ mod recheck_tests {
         let mut rounds = HashMap::new();
         assert!(!plan_recheck(&mut rounds, &set(&[1]), &set(&[]), true));
         assert!(rounds.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod spot_tests {
+    use super::*;
+
+    // A 1000 × 800 display at the origin (menu bar 30, so usable starts at y 30), columns
+    // 400 wide.
+    const FULL: Rect = Rect::new(0.0, 0.0, 1000.0, 800.0);
+    const AREA: Rect = Rect::new(0.0, 30.0, 1000.0, 770.0);
+    const W: f64 = 400.0;
+
+    fn spot(x: f64, others: &[Rect]) -> Spot {
+        choose_spot(x, W, AREA, FULL, others)
+    }
+
+    fn lands_on(s: &Spot, others: &[Rect]) -> bool {
+        let y = if s.hidden { FULL.max_y() - PEEK } else { AREA.y };
+        others.iter().any(|o| Rect::new(s.x, y, W, AREA.h).overlap_area(o) > 0.0)
+    }
+
+    #[test]
+    fn single_display_pinches_to_a_side_sliver() {
+        assert_eq!(spot(-900.0, &[]), Spot { x: -W + PEEK, moved: true, hidden: false, overlap: 0.0 });
+        assert_eq!(spot(1500.0, &[]), Spot { x: 1000.0 - PEEK, moved: true, hidden: false, overlap: 0.0 });
+    }
+
+    #[test]
+    fn a_column_on_screen_or_partly_toward_a_free_edge_stays() {
+        assert_eq!(spot(300.0, &[]), Spot { x: 300.0, moved: false, hidden: false, overlap: 0.0 });
+        assert_eq!(spot(-200.0, &[]), Spot { x: -200.0, moved: false, hidden: false, overlap: 0.0 });
+    }
+
+    #[test]
+    fn side_by_side_goes_below_toward_the_neighbour() {
+        let right = [Rect::new(1000.0, 0.0, 1200.0, 900.0)];
+        let s = spot(1500.0, &right);
+        assert!(s.hidden && s.moved && !lands_on(&s, &right));
+        assert_eq!(s.x, 1000.0 - W);
+        // A column partly over the neighbour is moved too.
+        let p = spot(800.0, &right);
+        assert!(p.moved && !lands_on(&p, &right));
+        // The free side still gets its sliver.
+        assert_eq!(spot(-900.0, &right).x, -W + PEEK);
+    }
+
+    #[test]
+    fn display_below_and_beside_uses_a_free_corner() {
+        // Monitor to the left, laptop below: leaving left can't pinch or go below.
+        let others = [Rect::new(-1200.0, 0.0, 1200.0, 900.0), Rect::new(0.0, 800.0, 1000.0, 700.0)];
+        // Every spot touches one of them; the far corner only by the sliver's width.
+        let s = spot(-900.0, &others);
+        assert!(s.hidden && s.overlap > 0.0 && s.overlap <= PEEK * 800.0, "{s:?}");
+        assert_eq!(s.x, 1000.0 - PEEK);
+    }
+
+    #[test]
+    fn l_shape_uses_the_other_corner() {
+        // Displays to the right and below-left: leaving right, the near corner
+        // (bottom-right) is taken by the display below, so the far one is used.
+        let others = [Rect::new(1000.0, 0.0, 1000.0, 800.0), Rect::new(600.0, 800.0, 1400.0, 800.0)];
+        let s = spot(1500.0, &others);
+        assert!(s.hidden && !lands_on(&s, &others), "{s:?}");
+        assert_eq!(s.x, -W + PEEK);
+    }
+
+    #[test]
+    fn no_free_spot_takes_the_least_overlap() {
+        let others = [
+            Rect::new(-2000.0, -1000.0, 2000.0, 3000.0),
+            Rect::new(1000.0, -1000.0, 2000.0, 3000.0),
+            Rect::new(0.0, 800.0, 1000.0, 1000.0),
+        ];
+        let s = spot(1500.0, &others);
+        assert!(s.moved && s.overlap > 0.0);
+        let worst = [-W + PEEK, 1000.0 - PEEK].iter().map(|&cx| others.iter().map(|o| Rect::new(cx, AREA.y, W, AREA.h).overlap_area(o)).sum::<f64>()).fold(0.0, f64::max);
+        assert!(s.overlap <= worst);
     }
 }
